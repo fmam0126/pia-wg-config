@@ -8,22 +8,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
-	"github.com/benburkert/dns"
 	"github.com/pkg/errors"
+)
+
+const (
+	piaRequestTimeout      = 30 * time.Second
+	wireguardServerTimeout = 5 * time.Second
 )
 
 type PIAWgClient interface {
 	GetToken() (string, error)
 	AddKey(token, publickey string) (AddKeyResult, error)
-	getMetadataServerForRegion() Server
 }
 
 type Region string
@@ -32,12 +35,10 @@ type ServerList map[Region][]Server
 type PIAClient struct {
 	region           string
 	wireguardServers ServerList
-	metadataServers  ServerList
 	username         string
 	password         string
 	verbose          bool
 	portForwarding   bool
-	caCert           []byte
 }
 
 type piaServerList struct {
@@ -50,21 +51,21 @@ type piaServerList struct {
 		PortForward bool   `json:"port_forward"`
 		Geo         bool   `json:"geo"`
 		Servers     struct {
-			Meta []Server `json:"meta"`
-			Wg   []Server `json:"wg"`
+			Wg []Server `json:"wg"`
 		} `json:"servers"`
 	} `json:"regions"`
 }
 
 type AddKeyResult struct {
-	Status     string   `json:"status"`
-	ServerKey  string   `json:"server_key"`
-	ServerPort int      `json:"server_port"`
-	ServerIP   string   `json:"server_ip"`
-	ServerVip  string   `json:"server_vip"`
-	PeerIP     string   `json:"peer_ip"`
-	PeerPubkey string   `json:"peer_pubkey"`
-	DNSServers []string `json:"dns_servers"`
+	Status           string   `json:"status"`
+	ServerKey        string   `json:"server_key"`
+	ServerPort       int      `json:"server_port"`
+	ServerIP         string   `json:"server_ip"`
+	ServerVip        string   `json:"server_vip"`
+	PeerIP           string   `json:"peer_ip"`
+	PeerPubkey       string   `json:"peer_pubkey"`
+	DNSServers       []string `json:"dns_servers"`
+	ServerCommonName string   `json:"-"`
 }
 
 type Server struct {
@@ -88,12 +89,6 @@ func NewPIAClient(username, password, region string, verbose bool, portForwardin
 		return nil, err
 	}
 
-	// Set servers
-	piaClient.metadataServers, err = piaClient.generateMetadataServerList(serverList)
-	if err != nil {
-		return nil, err
-	}
-
 	piaClient.wireguardServers, err = piaClient.generateWireguardServerList(serverList)
 	if err != nil {
 		return nil, err
@@ -102,16 +97,39 @@ func NewPIAClient(username, password, region string, verbose bool, portForwardin
 	return &piaClient, nil
 }
 
-// GetToken
+// GetToken authenticates against PIA's central API.
 func (p *PIAClient) GetToken() (string, error) {
-	server := p.getMetadataServerForRegion()
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	if err := form.WriteField("username", p.username); err != nil {
+		return "", errors.Wrap(err, "error encoding username")
+	}
+	if err := form.WriteField("password", p.password); err != nil {
+		return "", errors.Wrap(err, "error encoding password")
+	}
+	if err := form.Close(); err != nil {
+		return "", errors.Wrap(err, "error encoding token request")
+	}
 
-	url := fmt.Sprintf("https://%v/authv3/generateToken", server.Cn)
+	req, err := http.NewRequest(http.MethodPost, "https://www.privateinternetaccess.com/api/client/v2/token", &body)
+	if err != nil {
+		return "", errors.Wrap(err, "error creating token request")
+	}
+	req.Header.Set("Content-Type", form.FormDataContentType())
 
-	// Send request
-	resp, err := p.executePIARequest(server, url, "")
+	client := &http.Client{
+		Timeout: piaRequestTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", errors.Wrap(err, "error executing request")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("PIA token request failed with HTTP status %d", resp.StatusCode)
 	}
 
 	// Parse response
@@ -124,57 +142,69 @@ func (p *PIAClient) GetToken() (string, error) {
 		return "", errors.Wrap(err, "error decoding token response")
 	}
 
-	if p.verbose {
-		log.Print("Got token: ", tokenResp.Token)
+	if tokenResp.Token == "" {
+		return "", errors.New("PIA token response did not contain a token")
 	}
 
 	return tokenResp.Token, nil
 }
 
-// AddKey
+// AddKey registers the public key with an available WireGuard server in the selected region.
 func (p *PIAClient) AddKey(token, publickey string) (AddKeyResult, error) {
-	var addKeyResp AddKeyResult
-	server := p.getWireguardServerForRegion()
-
-	// Build http request
-	url := fmt.Sprintf("https://%v:1337/addKey?pt=%v&pubkey=%v", server.Cn, url.QueryEscape(token), url.QueryEscape(publickey))
-
-	// Send request
-	resp, err := p.executePIARequest(server, url, token)
-	if err != nil {
-		return addKeyResp, errors.Wrap(err, "error executing request")
+	servers := p.wireguardServers[Region(p.region)]
+	if len(servers) == 0 {
+		return AddKeyResult{}, fmt.Errorf("no WireGuard servers available for region %q", p.region)
 	}
 
-	// Parse response
-	err = json.NewDecoder(resp.Body).Decode(&addKeyResp)
-	if err != nil {
-		return addKeyResp, errors.Wrap(err, "error decoding add key response")
-	}
-
-	return addKeyResp, nil
-}
-
-func (p *PIAClient) getWireguardServerForRegion() Server {
 	if p.verbose {
-		log.Print("Getting wireguard server for region: ", p.region)
+		log.Print("Downloading PIA CA certificate")
 	}
-	return p.wireguardServers[Region(p.region)][0]
-}
+	roots, err := downloadPIACertificate()
+	if err != nil {
+		return AddKeyResult{}, errors.Wrap(err, "error downloading PIA CA certificate")
+	}
 
-func (p *PIAClient) getMetadataServerForRegion() Server {
-	if p.verbose {
-		log.Print("Getting metadata server for region: ", p.region)
+	query := url.Values{"pt": {token}, "pubkey": {publickey}}.Encode()
+	ctx, cancel := context.WithTimeout(context.Background(), piaRequestTimeout)
+	defer cancel()
+
+	var lastErr error
+	for _, server := range servers {
+		if ctx.Err() != nil {
+			break
+		}
+		if p.verbose {
+			log.Printf("Registering WireGuard key with %s (%s) in %s", server.Cn, server.IP, p.region)
+		}
+
+		result, err := addKeyToServer(ctx, server, roots, query)
+		if err == nil {
+			result.ServerCommonName = server.Cn
+			return result, nil
+		}
+		lastErr = fmt.Errorf("%s (%s): %w", server.Cn, server.IP, err)
+		if p.verbose {
+			log.Printf("WireGuard key registration failed: %v", lastErr)
+		}
 	}
-	return p.metadataServers[Region(p.region)][0]
+	if ctx.Err() != nil {
+		return AddKeyResult{}, fmt.Errorf("WireGuard key registration timed out in region %q (last attempt: %v): %w", p.region, lastErr, ctx.Err())
+	}
+	return AddKeyResult{}, fmt.Errorf("WireGuard key registration failed in region %q: %w", p.region, lastErr)
 }
 
 // getSeverList returns a list of servers from the PIA API
 func (p *PIAClient) getServerList() (piaServerList, error) {
 	var serverList piaServerList
 
-	resp, err := http.Get("https://serverlist.piaservers.net/vpninfo/servers/v6")
+	client := &http.Client{Timeout: piaRequestTimeout}
+	resp, err := client.Get("https://serverlist.piaservers.net/vpninfo/servers/v6")
 	if err != nil {
 		return piaServerList{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return piaServerList{}, fmt.Errorf("PIA server list request failed with HTTP status %d", resp.StatusCode)
 	}
 
 	// Strip the base64 garbage
@@ -205,15 +235,11 @@ func (p *PIAClient) generateWireguardServerList(list piaServerList) (ServerList,
 			continue
 		}
 
-		for _, server := range r.Servers.Wg {
-			servers[Region(r.ID)] = append(servers[Region(r.Name)], Server{
-				Cn: server.Cn,
-				IP: server.IP,
-			})
-		}
+		region := Region(r.ID)
+		servers[region] = append(servers[region], r.Servers.Wg...)
 	}
 
-	if len(servers) == 0 {
+	if len(servers[Region(p.region)]) == 0 {
 		if p.portForwarding {
 			return nil, errors.New("No servers found for region: " + p.region + " with port forwarding enabled")
 		}
@@ -224,135 +250,86 @@ func (p *PIAClient) generateWireguardServerList(list piaServerList) (ServerList,
 	return servers, nil
 }
 
-// generateMetadataServerList
-func (p *PIAClient) generateMetadataServerList(list piaServerList) (ServerList, error) {
-	servers := ServerList{}
-
-	for _, r := range list.Regions {
-		if p.portForwarding && !r.PortForward {
-			continue
-		}
-
-		for _, server := range r.Servers.Meta {
-			servers[Region(r.ID)] = append(servers[Region(r.Name)], Server{
-				Cn: server.Cn,
-				IP: server.IP,
-			})
-		}
+func addKeyToServer(ctx context.Context, server Server, roots *x509.CertPool, query string) (AddKeyResult, error) {
+	if net.ParseIP(server.IP) == nil {
+		return AddKeyResult{}, errors.New("PIA server list contains an invalid IP address")
 	}
 
-	if len(servers) == 0 {
-		if p.portForwarding {
-			return nil, errors.New("No servers found for region: " + p.region + " with port forwarding enabled")
-		}
-
-		return nil, errors.New("No servers found for region: " + p.region)
+	endpoint := url.URL{
+		Scheme:   "https",
+		Host:     net.JoinHostPort(server.Cn, "1337"),
+		Path:     "/addKey",
+		RawQuery: query,
 	}
-
-	return servers, nil
-}
-
-func (p *PIAClient) executePIARequest(server Server, url, token string) (*http.Response, error) {
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return nil, err
+		return AddKeyResult{}, errors.New("could not create WireGuard key registration request")
 	}
 
-	// Set header to JSON
-	req.Header.Set("Content-Type", "application/json")
-
-	// Set basic auth
-	if token == "" {
-		req.SetBasicAuth(p.username, p.password)
-	}
-
-	// Add certificate to shared pool
-	err = p.downloadPIACertificate()
-	if err != nil {
-		return nil, errors.Wrap(err, "error downloading ca certificate")
-	}
-
-	caCertPool := x509.NewCertPool()
-	caCertPool.AppendCertsFromPEM(p.caCert)
-
-	// Create DNS resolver for PIA addresses
-	zone := &dns.Zone{
-		Origin: "",
-		TTL:    5 * time.Minute,
-		RRs: dns.RRSet{
-			server.Cn: {
-				dns.TypeA: []dns.Record{
-					&dns.A{A: net.ParseIP(server.IP)},
-				},
-			},
+	// Dial the advertised IP and verify TLS against the advertised server name.
+	var dialer net.Dialer
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, net.JoinHostPort(server.IP, endpoint.Port()))
 		},
 	}
-	mux := new(dns.ResolveMux)
-	mux.Handle(dns.TypeANY, zone.Origin, zone)
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: (&dns.Client{
-			Resolver: mux,
-		}).Dial,
-	}
-
-	// Set custom DNS server
-	dialer := &net.Dialer{
-		Resolver: resolver,
-	}
-
-	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialer.DialContext(ctx, network, addr)
-	}
-
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs: caCertPool,
-			},
-			DialContext: dialContext,
+		Transport: transport,
+		Timeout:   wireguardServerTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 
-	// Execute the request
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		// An HTTP client error includes the URL, which carries the token.
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err
+		}
+		return AddKeyResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return AddKeyResult{}, fmt.Errorf("addKey returned HTTP status %d", resp.StatusCode)
 	}
 
-	// Log the response body
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
+	var result AddKeyResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return AddKeyResult{}, errors.Wrap(err, "error decoding addKey response")
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-
-	// Return error if status code is not 200
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("status code %v, response body: %s", resp.StatusCode, string(body))
+	if result.Status != "OK" {
+		return AddKeyResult{}, errors.New("PIA rejected the WireGuard key registration")
+	}
+	if result.ServerKey == "" || result.ServerIP == "" || result.PeerIP == "" || len(result.DNSServers) == 0 {
+		return AddKeyResult{}, errors.New("addKey response is missing WireGuard configuration details")
 	}
 
-	return resp, nil
+	return result, nil
 }
 
-// downloadPIACertificate downloads the PIA certificate
-func (p *PIAClient) downloadPIACertificate() error {
-	// caCert already loaded
-	if len(p.caCert) > 0 {
-		return nil
-	}
-
-	// Download certificate
-	resp, err := http.Get("https://raw.githubusercontent.com/pia-foss/desktop/master/daemon/res/ca/rsa_4096.crt")
+func downloadPIACertificate() (*x509.CertPool, error) {
+	client := &http.Client{Timeout: piaRequestTimeout}
+	resp, err := client.Get("https://raw.githubusercontent.com/pia-foss/desktop/master/daemon/res/ca/rsa_4096.crt")
 	if err != nil {
-		return err
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("PIA CA certificate request failed with HTTP status %d", resp.StatusCode)
 	}
 
-	// Parse certificate
-	p.caCert, err = ioutil.ReadAll(resp.Body)
+	cert, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(cert) {
+		return nil, errors.New("PIA CA certificate response contains no valid certificate")
 	}
 
-	return nil
+	return roots, nil
 }

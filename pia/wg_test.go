@@ -6,24 +6,17 @@ import (
 
 type PIAClientMock struct{}
 
-func (p *PIAClientMock) getMetadataServerForRegion() Server {
-	// Mock implementation for getMetadataServerForRegion
-	return Server{
-		Cn: "mock-server",
-		IP: "0.0.0.0",
-	}
-}
-
 func (p *PIAClientMock) GetToken() (string, error) {
 	return "", nil
 }
 
 func (p *PIAClientMock) AddKey(token, publickey string) (AddKeyResult, error) {
 	return AddKeyResult{
-		ServerIP:   "1.2.3.4",
-		DNSServers: []string{"1.1.1.1"},
-		PeerIP:     "4.5.6.7",
-		ServerKey:  publickey,
+		ServerIP:         "149.245.85.90",
+		DNSServers:       []string{"1.1.1.1"},
+		PeerIP:           "4.5.6.7",
+		ServerKey:        publickey,
+		ServerCommonName: "Server-12641-7a",
 	}, nil
 }
 
@@ -60,12 +53,12 @@ DNS = 1.1.1.1
 [Peer]
 PublicKey = test_publickey
 AllowedIPs = 0.0.0.0/0
-Endpoint = 1.2.3.4:1337
+Endpoint = 149.245.85.90:1337
 PersistentKeepalive = 25`,
 			wantErr: false,
 		},
 		{
-			name: "generate with serverCommonName",
+			name: "generate with the successful WireGuard server name",
 			fields: fields{
 				pia: &PIAClientMock{},
 				config: PIAWgGeneratorConfig{
@@ -82,9 +75,9 @@ DNS = 1.1.1.1
 [Peer]
 PublicKey = test_publickey
 AllowedIPs = 0.0.0.0/0
-Endpoint = 1.2.3.4:1337
+Endpoint = 149.245.85.90:1337
 PersistentKeepalive = 25
-ServerCommonName = mock-server`,
+ServerCommonName = Server-12641-7a`,
 			wantErr: false,
 		},
 	}

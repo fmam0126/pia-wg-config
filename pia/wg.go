@@ -124,8 +124,10 @@ func (p *PIAWgGenerator) generateConfig(key AddKeyResult, privatekey string) (st
 
 	var serverCommonName string
 	if p.serverName {
-		server := p.pia.getMetadataServerForRegion()
-		serverCommonName = server.Cn
+		if key.ServerCommonName == "" {
+			return "", errors.New("no PIA WireGuard server name available for the registered key")
+		}
+		serverCommonName = key.ServerCommonName
 	}
 
 	// execute template
