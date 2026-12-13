@@ -4,7 +4,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/Ephemeral-Dust/pia-wg-config/pia"
+	"github.com/fmam0126/pia-wg-config/pia"
 	cli "github.com/urfave/cli/v2"
 )
 

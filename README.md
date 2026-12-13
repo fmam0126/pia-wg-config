@@ -1,28 +1,43 @@
-This is a fork https://github.com/kylegrantlucas/pia-wg-config original script.
-
-I have updated it to use the latest PIA server lists. In addition added the following flags:
-
-- `--server, -s` adds the common name of the WireGuard server that accepted the key to the config file.
-- `--port-fowarding, -p` which will force the script to only use servers that support port forwarding. I haven't edge-cased this yet, so providing a server that doesn't support port forwarding may cause the script to fail.
-
-This is useful for adding it to Gluetun for port-forwarding. Additionally changed default PIA region to ca_toronto as this region supports port forwarding.
-
 # pia-wg-config
 
-A Wireguard config generator for Private Internet Access.
+A WireGuard config generator for Private Internet Access.
+
+This is a fork of [kylegrantlucas/pia-wg-config](https://github.com/kylegrantlucas/pia-wg-config), updated to use the latest PIA server lists.
+
+## Installation
+
+Requires Go 1.21 or newer.
+
+```sh
+go install github.com/fmam0126/pia-wg-config@latest
+```
+
+The binary is installed to `$(go env GOPATH)/bin`. Make sure that directory is on your `PATH`.
 
 ## Usage
 
-`go install github.com/Ephemeral-Dust/pia-wg-config@latest`
+```sh
+pia-wg-config -o wg0.conf USERNAME PASSWORD
+```
 
-`pia-wg-config -o wg0.conf USERNAME PASSWORD`
+You can now use `wg0.conf` to connect using your favorite WireGuard client.
 
-You can now use `wg0.conf` to connect using your favorite wireguard client.
+Flags go before the username and password.
+
+| Flag | Description |
+| --- | --- |
+| `--outfile`, `-o` | File to write the config to. Without it, the config is printed to the terminal. |
+| `--region`, `-r` | PIA region to connect to. Defaults to `ca_toronto`, which supports port forwarding. |
+| `--server`, `-s` | Add the common name of the WireGuard server that accepted the key to the config. |
+| `--port-forwarding`, `-p` | Only use servers that support port forwarding. Not tested against edge cases, so a region without port forwarding may cause a failure. |
+| `--verbose`, `-v` | Print verbose output. |
+
+`--server` and `--port-forwarding` are useful when using the config with Gluetun for port forwarding.
 
 ## Background
 
-Based off of the [manual-connections](https://github.com/pia-foss/manual-connections) scripts provided FOSS by Private Internet Access.
+Based on the [manual-connections](https://github.com/pia-foss/manual-connections) scripts provided FOSS by Private Internet Access.
 
 Golang was chosen to provide stability and portability to the scripts.
 
-`pia-wg-config` is entirely self-contained and does require any external files.
+`pia-wg-config` is entirely self-contained and does not require any external files.

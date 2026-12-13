@@ -1,4 +1,4 @@
-module github.com/Ephemeral-Dust/pia-wg-config
+module github.com/fmam0126/pia-wg-config
 
 go 1.21
 
